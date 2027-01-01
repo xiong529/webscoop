@@ -46,8 +46,42 @@ def ensure_browsers_path():
 
 _LAUNCH_ARGS = (
     "--disable-blink-features=AutomationControlled",
+    "--disable-features=AutomationControlled,Translate,BackForwardCache",
     "--disable-dev-shm-usage",
+    "--lang=zh-CN",
+    "--no-first-run",
 )
+
+# 反自动化检测初始化脚本（stealth 最小集）：
+# - navigator.webdriver 置 undefined（真实浏览器为 undefined/false）
+# - navigator.languages / plugins / chrome 对象补全
+# 在页面任何脚本执行前注入（context.add_init_script）。
+_STEALTH_JS = """
+(() => {
+  try {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  } catch (e) {}
+  try {
+    window.chrome = window.chrome || { runtime: {}, app: {}, csi: () => {}, loadTimes: () => {} };
+  } catch (e) {}
+  try {
+    Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'zh', 'en'] });
+  } catch (e) {}
+  try {
+    Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+  } catch (e) {}
+})();
+"""
+
+
+def _default_user_agent(browser) -> str:
+    """构造与当前 Chromium 版本一致的桌面 UA，去掉 HeadlessChrome 特征。"""
+    ver = getattr(browser, "version", "") or "131.0.0.0"
+    if "Headless" in ver:
+        ver = ver.replace("Headless", "")
+    return ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"Chrome/{ver} Safari/537.36")
 
 # 轮询节流（秒）：两次轮询间隔
 _POLL_INTERVAL = 0.35
@@ -91,7 +125,12 @@ async def _launch_browser_async():
     global _browser, _playwright
     from playwright.async_api import async_playwright
     p = await async_playwright().start()
-    b = await p.chromium.launch(headless=True, args=list(_LAUNCH_ARGS))
+    try:
+        b = await p.chromium.launch(
+            headless=True, args=list(_LAUNCH_ARGS),
+            ignore_default_args=["--enable-automation"])
+    except TypeError:
+        b = await p.chromium.launch(headless=True, args=list(_LAUNCH_ARGS))
     _playwright = p
     _browser = b
 
@@ -178,13 +217,19 @@ async def _render_async(browser, url, timeout, proxy, user_agent,
     """
     # 登录态注入：优先按域名作用域 add_cookies（跨域子资源不泄漏 Cookie 头）
     cookie_list, extra_headers = _cookie_ctx_for(url)
+    ua = user_agent or _default_user_agent(browser)
     context = await browser.new_context(
-        viewport={"width": 1280, "height": 800},
+        viewport={"width": 1366, "height": 850},
         locale="zh-CN",
-        user_agent=user_agent,
+        timezone_id="Asia/Shanghai",
+        user_agent=ua,
         extra_http_headers=extra_headers or None,
         proxy={"server": proxy} if proxy else None,
     )
+    try:
+        await context.add_init_script(_STEALTH_JS)
+    except Exception:
+        pass
     if cookie_list:
         try:
             await context.add_cookies(cookie_list)
@@ -205,27 +250,40 @@ async def _render_async(browser, url, timeout, proxy, user_agent,
                     ctype = resp.headers.get("content-type", "")
                 except Exception:
                     ctype = ""
-                if ctype and "json" not in ctype:
+                cl = (ctype or "").lower()
+                # 只跳过明确的静态资源；有些平台接口返回 text/plain 或空
+                # Content-Type，靠内容嗅探（能否 json.loads）判断。
+                if cl and any(x in cl for x in (
+                        "image/", "video/", "audio/", "font/",
+                        "text/css", "javascript")):
                     return
                 try:
                     body = await resp.text()
                 except Exception:
                     return
-                if not body or len(body) > 2_000_000:
+                if not body or len(body) > 4_000_000:
+                    return
+                stripped = body.lstrip()
+                if not stripped or stripped[0] not in "{[":
                     return
                 try:
                     data = _json.loads(body)
                 except Exception:
                     return
-                if isinstance(data, dict):
+                if isinstance(data, (dict, list)):
                     apis.append(data)
 
             page.on("response", _on_response)
-        await page.goto(
+        nav = await page.goto(
             url,
             wait_until="domcontentloaded",
             timeout=(timeout or config.RENDER_TIMEOUT) * 1000,
         )
+        # 风控拦截页（412/403 等）：直接判定渲染失败，避免把拦截页当正常
+        # 内容解析出一堆无关推荐资源。
+        if api_filters and nav is not None and \
+                getattr(nav, "status", 0) in (401, 403, 412, 429, 451):
+            return None
 
         budget = (timeout or config.RENDER_TIMEOUT) if api_filters else (
             min((timeout or config.RENDER_TIMEOUT), 8.0))
@@ -272,22 +330,33 @@ async def _wait_api_stable(page, apis, budget: float, scroll_max: int, started: 
                 if scrolled >= scroll_max:
                     break  # 无数据且滚完了 → 不再等
                 scrolled += 1
-                try:
-                    await page.mouse.wheel(0, 2400)
-                    await page.wait_for_timeout(500)
-                except Exception:
+                if not await _scroll_page(page):
                     break
+                await page.wait_for_timeout(500)
                 slices = 0
         # 数据不增长但还未到稳定窗口：继续滚动触发下一页
         if scrolled < scroll_max and slices >= _STABLE_SLICES - 2 and prev > 0:
             scrolled += 1
-            try:
-                await page.mouse.wheel(0, 2400)
-                await page.wait_for_timeout(600)
-            except Exception:
+            if not await _scroll_page(page):
                 break
+            await page.wait_for_timeout(600)
             slices = 0
     return
+
+
+async def _scroll_page(page) -> bool:
+    """滚动页面触发懒加载/加载更多（JS 滚动为主，鼠标滚轮兜底）。"""
+    try:
+        await page.evaluate(
+            "() => window.scrollBy(0, Math.max(window.innerHeight || 800, 800))")
+        return True
+    except Exception:
+        pass
+    try:
+        await page.mouse.wheel(0, 2400)
+        return True
+    except Exception:
+        return False
 
 
 async def _wait_dom_settled(page, budget: float, started: float):

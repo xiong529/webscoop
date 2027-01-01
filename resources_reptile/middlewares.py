@@ -264,12 +264,40 @@ class RenderPageMiddleware:
         filters = api_filters_for(url)
         ad = page_adapter(url)
         scroll = ad.scroll_max if ad else 0
+        meta = dict(request.meta)
+        # 先试静态内嵌状态 / 移动分享页（免浏览器，快且不易触发风控）
+        if ad and not request.meta.get("render"):
+            try:
+                from gui_fetch import FetchSession
+                from platform_static import static_platform_items
+                sess = FetchSession()
+                try:
+                    shtml, _final, sitems = static_platform_items(sess, ad, url)
+                finally:
+                    sess.close()
+                if sitems:
+                    from scrapy.http import HtmlResponse
+                    meta["render_api_resources"] = sitems
+                    meta["render_api_count"] = len(sitems)
+                    return HtmlResponse(
+                        url, status=200, headers={},
+                        body=(shtml or "<html></html>").encode("utf-8"),
+                        encoding="utf-8", request=request, meta=meta,
+                    )
+            except Exception:
+                pass
         html, apis = render_page_api(
             url, api_filters=filters, proxy=proxy, user_agent=ua, scroll_max=scroll)
         # 渲染失败 → 回退静态抓取（render_done 已置位，本轮不再渲染）
         if not html:
             return request
-        meta = dict(request.meta)
+        if ad:
+            # 渲染后的 DOM 里也可能带内嵌状态（B 站 __playinfo__ 等）
+            try:
+                from embedded_state import extract_embedded_json
+                apis = list(apis or []) + extract_embedded_json(html)
+            except Exception:
+                pass
         if ad and apis:
             # 空壳平台：从捕获的接口响应直接提取媒体资源挂给 spider
             items = extract_media_from_api(apis, limit=config.RENDER_API_LIMIT,

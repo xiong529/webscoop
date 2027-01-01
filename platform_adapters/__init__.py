@@ -63,6 +63,33 @@ class PlatformAdapter:
         """
         return []
 
+    def extract_from_html(self, html: str, url: str = "",
+                          limit: int = 300) -> list[dict]:
+        """从静态 HTML 内嵌状态（SSR/水合 JSON）直接提取资源。
+
+        无需浏览器：抖音分享页 _ROUTER_DATA、小红书 __INITIAL_STATE__、
+        B 站 __playinfo__ 等都在源码里，静态请求即可拿到直链。
+        """
+        if not html:
+            return []
+        from embedded_state import extract_embedded_json
+        blobs = extract_embedded_json(html)
+        if not blobs:
+            return []
+        return self.extract(blobs, limit=limit)
+
+    def static_targets(self, page_url: str) -> list[str]:
+        """静态兜底候选 URL（无需浏览器的 SSR 分享页等）。
+
+        例如抖音详情页 -> iesdouyin 移动分享页（带完整 _ROUTER_DATA）。
+        返回空列表表示无专属静态入口。
+        """
+        return []
+
+    def normalize_media_url(self, url: str) -> str:
+        """平台特有的直链规整（如抖音 watermark 端点 -> 无水印端点）。"""
+        return url
+
 
 def _discover_adapters() -> list[PlatformAdapter]:
     """扫描本包目录，自动实例化并注册所有 PlatformAdapter 子类。

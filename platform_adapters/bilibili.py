@@ -51,6 +51,18 @@ class BilibiliAdapter(PlatformAdapter):
         if not picked:
             return []
         v = next(v for v, f in pairs if f is picked)
+        # DASH 视频流不含音轨：补选一条最佳音频流给下载层（可选合并）
+        audio_url = ""
+        audio_opts = []
+        for au in (dash.get("audio") or []):
+            if not isinstance(au, dict):
+                continue
+            au_url = au.get("baseUrl") or au.get("base_url") or ""
+            if isinstance(au_url, str) and au_url.startswith("http"):
+                audio_opts.append((au.get("bandwidth") or 0, au_url))
+        if audio_opts:
+            audio_opts.sort(key=lambda x: x[0], reverse=True)
+            audio_url = audio_opts[0][1]
         return [{
             "url": picked.url,
             "kind": "video",
@@ -62,6 +74,7 @@ class BilibiliAdapter(PlatformAdapter):
             "width": picked.width,
             "height": picked.height,
             "alt_url": "",
+            "audio_url": audio_url,
         }]
 
     def _durl_resources(self, durls: list, title: str, pic: str) -> list[dict]:

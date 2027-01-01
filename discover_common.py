@@ -710,7 +710,51 @@ def extract_media_from_html(html: str, page_url: str = "") -> dict:
         if play_url:
             video_url = play_url
 
+    # 通用兜底：JSON-LD / 内嵌 SSR 状态里的 VideoObject.contentUrl / image
+    if not video_url or not image_url:
+        try:
+            from embedded_state import extract_embedded_json
+            blobs = extract_embedded_json(html)
+        except Exception:
+            blobs = []
+        found_v, found_i = _media_from_jsonld(blobs)
+        if not video_url and found_v:
+            video_url = found_v
+        if not image_url and found_i:
+            image_url = highres_url(found_i) if found_i.startswith("http") else found_i
+
     return {"title": title, "video_url": video_url, "image_url": image_url}
+
+
+def _media_from_jsonld(blobs) -> tuple[str, str]:
+    """从内嵌 JSON 中找 schema.org VideoObject 等常见媒体字段。"""
+    video_url = ""
+    image_url = ""
+
+    def walk(o):
+        nonlocal video_url, image_url
+        if isinstance(o, dict):
+            vu = o.get("contentUrl") or o.get("contentURL") or o.get("video_url")
+            if isinstance(vu, str) and vu.startswith("http") and not video_url:
+                video_url = vu
+            iu = o.get("thumbnailUrl") or o.get("image")
+            if isinstance(iu, list) and iu:
+                iu = iu[0]
+            if isinstance(iu, dict):
+                iu = iu.get("url")
+            if isinstance(iu, str) and iu.startswith("http") and not image_url:
+                image_url = iu
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    for b in blobs or []:
+        walk(b)
+        if video_url and image_url:
+            break
+    return video_url, image_url
 
 
 _PLAYINFO_RE = re.compile(

@@ -15,22 +15,26 @@ class XiaohongshuAdapter(PlatformAdapter):
     name = "xiaohongshu"
     hosts = ("xiaohongshu.com",)
     path_regex = (r"^/(explore|user|search_result|discovery)/",)
-    api_filters = ("edith.xiaohongshu.com/api/sns/web/",)
+    api_filters = ("edith.xiaohongshu.com/api/sns/web/", "/api/sns/web/")
     scroll_max = 4
 
     def _note_resources(self, note: dict) -> list[dict]:
         out = []
-        nid = note.get("id") or note.get("noteId") or ""
-        name = str(note.get("title") or nid or "xhs")[:60]
+        nid = note.get("id") or note.get("noteId") or note.get("note_id") or ""
+        name = str(note.get("title") or note.get("displayTitle") or nid or "xhs")[:60]
         v = note.get("video") or {}
         streams = []
 
         def collect_streams(obj):
             if isinstance(obj, dict):
-                u = obj.get("masterUrl")
-                if isinstance(u, str) and u.startswith("http"):
-                    streams.append(u)
-                    return
+                for key in ("masterUrl", "master_url"):
+                    u = obj.get(key)
+                    if isinstance(u, str) and u.startswith("http"):
+                        streams.append(u)
+                for key in ("backupUrls", "backup_urls"):
+                    for u in (obj.get(key) or []):
+                        if isinstance(u, str) and u.startswith("http"):
+                            streams.append(u)
                 for vv in obj.values():
                     collect_streams(vv)
             elif isinstance(obj, list):
@@ -40,17 +44,26 @@ class XiaohongshuAdapter(PlatformAdapter):
         # 递归收集所有 masterUrl（media.stream.h264[*].masterUrl 等形态）
         collect_streams(v)
         if streams:
+            cover = v.get("cover") if isinstance(v.get("cover"), dict) else {}
             out.append({
                 "url": streams[0], "kind": "video", "name": name,
                 "ext": "mp4", "page": streams[0],
-                "preview": (v.get("cover") or {}).get("urlDefault")
-                if isinstance(v.get("cover"), dict) else "",
+                "preview": cover.get("urlDefault") or cover.get("urlPre") or "",
                 "width": 0, "height": 0, "alt_url": "",
             })
         for img in (note.get("imageList") or []):
             if not isinstance(img, dict):
                 continue
-            u = img.get("urlOrigin") or img.get("urlDefault")
+            u = (img.get("urlOrigin") or img.get("urlDefault")
+                 or img.get("url") or img.get("urlPre"))
+            if not (isinstance(u, str) and u.startswith("http")):
+                # infoList 里取最高清场景（WB_DFT）或第一条
+                info = img.get("infoList") or []
+                for meta in info:
+                    if isinstance(meta, dict) and isinstance(meta.get("url"), str):
+                        u = meta["url"]
+                        if meta.get("imageScene") in (None, "WB_DFT", "CRD_WM_JPG"):
+                            break
             if isinstance(u, str) and u.startswith("http"):
                 out.append({
                     "url": u, "kind": "image", "name": name,
@@ -66,7 +79,8 @@ class XiaohongshuAdapter(PlatformAdapter):
 
         def walk(o):
             if isinstance(o, dict):
-                if "id" in o and ("imageList" in o or "video" in o):
+                if ("id" in o or "noteId" in o or "note_id" in o) \
+                        and ("imageList" in o or "video" in o):
                     acks.append(o)
                     return
                 for v in o.values():

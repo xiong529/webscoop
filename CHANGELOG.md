@@ -3,6 +3,15 @@
 格式：平台差异说明见 scripts/changelog_gen.py（发版草稿自动生成入口）；
 本文件为按版本手校的汇总，发版时以生成器草稿为准微调。
 
+## 1.0.10（2027-01-01）抓取能力增强
+
+- 新增 `embedded_state.py`：从页面内嵌 SSR/水合状态提取 JSON（抖音 `_ROUTER_DATA` / `RENDER_DATA`、小红书 `__INITIAL_STATE__`、快手 `INIT_STATE`、B 站 `__playinfo__`、JSON-LD），内置 JS 字面量清洗（`undefined` / `new Set` / 尾逗号等）
+- 新增 `platform_static.py`：平台页静态优先抓取，免浏览器且不易触发风控；抖音走移动分享页两段式（首次下发 ttwid 空壳，同会话重试）并把 `playwm` 换为无水印 `play`；快手用移动 UA 拿 `m.gifshow.com` 服务端渲染页；B 站走 view + playurl 静态 API（带 buvid3/buvid4）兜底
+- 平台适配器增强：快手递归/字符串列表直链与封面；小红书 `noteId` / `master_url` / `infoList` 回退；B 站 DASH 音视频分轨（新增 `audio_url`，系统有 ffmpeg 时下载后无损合并）
+- 渲染器增强：真实 Chrome UA、反自动化检测 init script、去掉 `--enable-automation`、支持任意 Content-Type 的 JSON 接口捕获（dict/list）、滚动兜底；401/403/412/429/451 风控页判定为失败，不再解析出无关推荐资源
+- 通用站点：补充懒加载属性（`data-lazy-src` / `srcset` / `poster` 等）、内联脚本媒体直链、JSON-LD `contentUrl` 兜底
+- Scrapy 渲染中间件同步静态优先 + 内嵌状态提取；新增 `unit_embedded` 单测
+
 ## 1.0.9（2026-08-20）可观测性批
 
 - 定时真实冒烟：GitHub Actions cron 每天对抖音/快手/B站真实页面跑「渲染→接口捕获→提取」链路，页面能加载但提取 0 资源自动开 issue（治"无声坏掉"）；传输层失败仅警告不误报

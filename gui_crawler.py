@@ -222,6 +222,7 @@ class Resource:
         self.kind = DISPLAY_KIND.get(self.category, "file")
         self.width = 0      # 宽（像素），未知为 0
         self.height = 0     # 高（像素），未知为 0
+        self.audio_url = ""  # DASH 等分轨视频的音频流地址（可选，下载后合并）
 
     @property
     def is_media(self) -> bool:
@@ -239,6 +240,7 @@ class Resource:
             "content_type": self.content_type,
             "category": self.category,
             "kind": self.kind,
+            "audio_url": self.audio_url,
         }
 
 
@@ -249,6 +251,10 @@ class _RenderedPage:
         self.url = url
         self.headers = {"Content-Type": "text/html; charset=utf-8"}
         self.content = html.encode("utf-8", errors="replace")
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", errors="replace")
 
     @property
     def soup(self) -> BeautifulSoup:
@@ -266,16 +272,43 @@ class Discoverer:
 
     LINK_SELECTORS = {
         "a[href]": "href",
+        "a[data-href]": "data-href",
         "img[src]": "src",
         "img[data-src]": "data-src",
         "img[data-original]": "data-original",
+        "img[data-lazy-src]": "data-lazy-src",
+        "img[data-url]": "data-url",
+        "img[srcset]": "srcset",
+        "img[data-srcset]": "data-srcset",
         "video[src]": "src",
+        "video[data-src]": "data-src",
+        "video[poster]": "poster",
         "video source[src]": "src",
+        "video source[data-src]": "data-src",
         "source[src]": "src",
+        "source[srcset]": "srcset",
         "audio[src]": "src",
         "audio source[src]": "src",
         "meta[content]": "content",  # og:image 等
     }
+
+    @staticmethod
+    def _srcset_best(value: str) -> str:
+        """从 srcset 里挑最大（描述符数值最高）的 URL。"""
+        best_url, best_score = "", -1.0
+        for part in (value or "").split(","):
+            seg = part.strip().split()
+            if not seg:
+                continue
+            u = seg[0]
+            score = 0.0
+            if len(seg) > 1:
+                m = re.match(r"([0-9.]+)([wx])", seg[1])
+                if m:
+                    score = float(m.group(1)) * (1000 if m.group(2) == "x" else 1)
+            if score > best_score:
+                best_score, best_url = score, u
+        return best_url
 
     def __init__(self, session: FetchSession | None = None, render_mode: bool = False,
                  stop_event: threading.Event | None = None,
@@ -361,6 +394,20 @@ class Discoverer:
             return None
         return resp
 
+    def _page_html(self, resp) -> str:
+        """取响应/渲染页的 HTML 文本（跨 FetchResponse/_RenderedPage 统一）。"""
+        try:
+            text = getattr(resp, "text", None)
+            if isinstance(text, str) and text:
+                return text
+        except Exception:
+            pass
+        try:
+            content = getattr(resp, "content", b"") or b""
+            return content.decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+
     def discover(self, page_url: str, progress_cb: Callable | None = None) -> tuple[list[Resource], str]:
         """发现页面上的资源。返回 (资源列表, 页面标题)。
 
@@ -381,7 +428,33 @@ class Discoverer:
         render = bool(self.render_mode or self._adapter)
         capture_api = bool(self._adapter)
         self.api_records = []
-        first = self._fetch_page(page_url, render=render, capture_api=capture_api)
+        first = None
+        if capture_api:
+            # 1) 静态优先：页面内嵌 SSR 状态 -> 移动分享页（抖音 _ROUTER_DATA，
+            #    ttwid 两段式）-> B 站静态 API（view+playurl）。免浏览器、快且稳。
+            try:
+                from platform_static import static_platform_items
+                html, final, items = static_platform_items(
+                    self.session, self._adapter, page_url)
+                if items:
+                    from embedded_state import extract_embedded_json
+                    self.api_records.extend(extract_embedded_json(html))
+                    first = _RenderedPage(html, final)
+            except Exception:
+                first = None
+            # 2) 浏览器渲染 + 捕获签名接口
+            if first is None:
+                first = self._fetch_page(page_url, render=True, capture_api=True)
+            # 渲染后的 DOM 里也可能带内嵌状态（如 B 站 __playinfo__）
+            if first is not None and not self.api_records:
+                try:
+                    from embedded_state import extract_embedded_json
+                    self.api_records.extend(
+                        extract_embedded_json(self._page_html(first)))
+                except Exception:
+                    pass
+        else:
+            first = self._fetch_page(page_url, render=render, capture_api=capture_api)
         if first is None:
             raise requests.HTTPError(f"页面加载失败：{page_url}")
         ctype = first.headers.get("Content-Type", "")
@@ -454,9 +527,26 @@ class Discoverer:
                     if attr == "content" and "og:" not in node.get("property", ""):
                         # meta 仅保留 og:image / og:video 等带 property 的
                         continue
+                    if attr in ("srcset", "data-srcset"):
+                        val = self._srcset_best(val)
+                        if not val:
+                            continue
                     abs_url = urljoin(base, val.strip())
                     if abs_url.startswith(("http://", "https://")):
                         raw_urls.add(abs_url)
+            # 内嵌脚本/JSON 里的媒体直链（转义 \/ 、\u002F 还原）
+            try:
+                html_text = str(sub)
+            except Exception:
+                html_text = ""
+            for m in re.finditer(
+                    r'https?:\\?/\\?/[^"\'<>\s]+?\.'
+                    r'(?:mp4|webm|mkv|mov|m4v|m3u8|jpe?g|png|webp|gif)'
+                    r'(?:\?[^"\'<>\s]*)?', html_text, re.IGNORECASE):
+                u = (m.group(0).replace("\\/", "/")
+                     .replace("\\u002F", "/").replace("&amp;", "&"))
+                if u.startswith(("http://", "https://")):
+                    raw_urls.add(u)
 
         # ---- 构建资源（图片/视频先升级为高清直链）----
         # 分页站点页面 URL 常带 ?page= 等参数，page_url 统一记首屏 URL。
@@ -582,6 +672,7 @@ class Discoverer:
                 r.raw_url = it.get("alt_url") or ""
                 r.width = it.get("width") or 0
                 r.height = it.get("height") or 0
+                r.audio_url = it.get("audio_url") or ""
                 resources.append(r)
             if resources:
                 title = title or "(签名接口站)"
@@ -1089,6 +1180,13 @@ class Downloader:
         for attempt in range(retries + 1):
             try:
                 self._download_attempt(r, dl_url, headers, tmp, dest)
+                # DASH 分轨：系统有 ffmpeg 时把音频轨合并进视频（无 ffmpeg 跳过）
+                if getattr(r, "audio_url", "") and r.kind == "video":
+                    try:
+                        from media_mux import mux_audio
+                        mux_audio(self.session, dest, r.audio_url, headers)
+                    except Exception:
+                        pass
                 _st = _get_stats()
                 size = os.path.getsize(dest) if os.path.exists(dest) else 0
                 _st.add_downloaded(1, size)

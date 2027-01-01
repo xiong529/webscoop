@@ -12,7 +12,11 @@ a_bogus 等参数）。捕获到的响应里，带 ``aweme_id`` + ``video`` /
 
 from __future__ import annotations
 
+import re
+
 from platform_adapters import PlatformAdapter
+
+_AWEME_ID_RE = re.compile(r"/(?:video|note|slides)/(\d{8,})|(?:modal_id|item_ids?)=(\d{8,})")
 
 
 class DouyinAdapter(PlatformAdapter):
@@ -25,13 +29,35 @@ class DouyinAdapter(PlatformAdapter):
     #: aweme 详情里的视频直链字段（按质量从高到低）
     _PLAY_KEYS = ("play_addr_265", "play_addr_h264", "play_addr_h265", "play_addr")
 
+    def normalize_media_url(self, url: str) -> str:
+        """分享页直链带 /playwm/（有水印），换成 /play/ 即无水印原始流。"""
+        if not isinstance(url, str):
+            return ""
+        return url.replace("/playwm/", "/play/")
+
+    def static_targets(self, page_url: str) -> list[str]:
+        """详情页 -> 移动分享页（服务端渲染完整 _ROUTER_DATA，无需签名）。"""
+        m = _AWEME_ID_RE.search(page_url or "")
+        if not m:
+            return []
+        aweme_id = m.group(1) or m.group(2)
+        return [f"https://www.iesdouyin.com/share/video/{aweme_id}/"]
+
     def _pick_play_url(self, video: dict) -> str:
         for key in self._PLAY_KEYS:
             pa = video.get(key) or {}
             lst = pa.get("url_list") or []
             for u in lst:
                 if isinstance(u, str) and u.startswith("http"):
-                    return u
+                    return self.normalize_media_url(u)
+        # 兜底：bit_rate 多档流里挑一档
+        for br in (video.get("bit_rate") or []):
+            if not isinstance(br, dict):
+                continue
+            pa = br.get("play_addr") or {}
+            for u in (pa.get("url_list") or []):
+                if isinstance(u, str) and u.startswith("http"):
+                    return self.normalize_media_url(u)
         return ""
 
     def _pick_formats(self, video: dict) -> list[dict]:
@@ -46,11 +72,26 @@ class DouyinAdapter(PlatformAdapter):
             if not u:
                 continue
             out.append({
-                "url": u,
+                "url": self.normalize_media_url(u),
                 "width": pa.get("width") or 0,
                 "height": pa.get("height") or 0,
                 "size": pa.get("data_size") or 0,
                 "label": key,
+            })
+        for br in (video.get("bit_rate") or []):
+            if not isinstance(br, dict):
+                continue
+            pa = br.get("play_addr") or {}
+            u = next((x for x in (pa.get("url_list") or [])
+                      if isinstance(x, str) and x.startswith("http")), "")
+            if not u:
+                continue
+            out.append({
+                "url": self.normalize_media_url(u),
+                "width": pa.get("width") or video.get("width") or 0,
+                "height": pa.get("height") or video.get("height") or 0,
+                "size": pa.get("data_size") or 0,
+                "label": f"bitrate{br.get('gear_name') or br.get('quality_type') or ''}",
             })
         return out
 
@@ -95,9 +136,10 @@ class DouyinAdapter(PlatformAdapter):
         out = []
         imgs = aweme.get("images") or []
         for img in imgs:
-            lst = img.get("url_list") or []
+            lst = (img.get("url_list") or img.get("download_url_list") or [])
             for _i, u in enumerate(lst):
                 if isinstance(u, str) and u.startswith("http"):
+                    u = self.normalize_media_url(u)
                     out.append({
                         "url": u,
                         "kind": "image",
@@ -126,9 +168,11 @@ class DouyinAdapter(PlatformAdapter):
                 if "aweme_info" in o and isinstance(o["aweme_info"], dict):
                     walk(o["aweme_info"])
                     return
-                if "aweme_id" in o and ("video" in o or "images" in o):
-                    acks.append(o)
-                    return
+                if ("aweme_id" in o
+                        or ("desc" in o and ("video" in o or "images" in o))):
+                    if "video" in o or "images" in o:
+                        acks.append(o)
+                        return
                 for v in o.values():
                     walk(v)
             elif isinstance(o, list):
